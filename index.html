@@ -2465,20 +2465,21 @@
         // FIX: userRolesForFirebase removed — no longer writing to /userRoles root
         function userRolesForFirebase() { return {}; }
         async function loadCurrentUserRole(uid) {
-            currentUserRole = 'guest';
-            if (!firebaseReady || !firebaseDb || !uid) return currentUserRole;
+            // FIX: preserve existing role as fallback — never blindly reset to 'guest'
+            const fallbackRole = currentUser?.role || currentUserRole || 'guest';
+            if (!firebaseReady || !firebaseDb || !uid) { currentUserRole = fallbackRole; return currentUserRole; }
             try {
                 // FIX: read role from /users/{uid} instead of /userRoles
                 const userSnap = await firebaseDb.ref(`users/${uid}`).once('value');
                 const profile = userSnap.val();
-                currentUserRole = profile?.role || 'guest';
+                currentUserRole = profile?.role || fallbackRole;
             } catch (err) {
                 if (isPermissionError(err)) {
                     console.warn('[Firebase] Permission denied reading user role. Using local role.');
                 } else {
                     console.warn('[Firebase] Could not load user role before sync:', err);
                 }
-                currentUserRole = currentUser?.role || 'guest';
+                currentUserRole = fallbackRole;
             }
             return currentUserRole;
         }
@@ -2920,15 +2921,18 @@
                 if (value === undefined) return;
                 firebaseRemoteCache[path] = JSON.stringify(value ?? null);
                 console.log(`[Firebase] Realtime Update Received: /${path}`);
-                // FIX: empty snapshot should initialize cleanly instead of permanently preserving stale cache
+                // FIX: empty snapshot should NOT wipe existing local data
+                // If Firebase path is empty but we have local data, keep local data
+                // This prevents the common scenario where Firebase rules block reads and null snapshots wipe the cache
                 if (value === null && path !== 'settings' && path !== 'results') {
-                    console.log(`[Firebase] Empty snapshot at /${path}; initializing to empty.`);
-                    // Initialize to empty array/object so future realtime updates work
-                    if (FIREBASE_LIST_PATHS.has(path)) {
-                        const mappedKey = path === 'payments' ? 'fees' : path === 'services' ? 'schoolServices' : path === 'cbt' ? 'cbtQuestions' : path;
-                        if (Array.isArray(db[mappedKey]) && db[mappedKey].length === 0) return; // already empty
+                    const mappedKey = path === 'payments' ? 'fees' : path === 'services' ? 'schoolServices' : path === 'cbt' ? 'cbtQuestions' : path;
+                    const localData = db[mappedKey];
+                    const hasLocalData = Array.isArray(localData) ? localData.length > 0 : (localData && typeof localData === 'object' && Object.keys(localData).length > 0);
+                    if (hasLocalData) {
+                        console.log(`[Firebase] Empty snapshot at /${path}; keeping existing local cache (${Array.isArray(localData) ? localData.length : Object.keys(localData).length} records).`);
+                        return;
                     }
-                    // Do NOT return here — fall through to apply the null value as empty
+                    console.log(`[Firebase] Empty snapshot at /${path}; initializing to empty.`);
                 }
                 if (path === 'payments' || path === 'fees') db.fees = normalizeFirebaseList(value);
                 else if (path === 'publicSettings') { if (value && typeof value === 'object') db.settings = Object.assign({}, db.settings, value); }
@@ -2972,15 +2976,36 @@
         }
         async function seedMissingFirebasePathsFromCache() {
             if (!firebaseReady || !firebaseDb || !auth?.currentUser || currentUserRole !== 'admin') return;
+            // FIX: Seed by writing individual child records instead of root-level set()
+            // Firebase rules typically require per-record writes, not root collection writes
             for (const path of FIREBASE_SYNC_PATHS) {
-                // FIX: NEVER seed /users or /userRoles root — rules deny access to entire collections
                 if (path === 'users' || path === 'userRoles') continue;
-                const snap = await firebaseDb.ref(path).once('value');
-                if (!snap.exists()) {
-                    const value = firebaseValueForPath(path, localValueForFirebasePath(path));
-                    if (value && (typeof value !== 'object' || Object.keys(value).length)) {
-                        console.log(`[Firebase] Seeding empty /${path} from local cache.`);
-                        await firebaseDb.ref(path).set(value).catch(err => console.warn(`[Firebase] seed failed for /${path}:`, err));
+                try {
+                    const snap = await firebaseDb.ref(path).once('value');
+                    if (!snap.exists()) {
+                        const localValue = localValueForFirebasePath(path);
+                        const value = firebaseValueForPath(path, localValue);
+                        if (value && typeof value === 'object' && Object.keys(value).length) {
+                            console.log(`[Firebase] Seeding empty /${path} from local cache (${Object.keys(value).length} records).`);
+                            // Write each child record individually to avoid root-level permission_denied
+                            const updates = {};
+                            for (const [key, val] of Object.entries(value)) {
+                                updates[`${path}/${key}`] = val;
+                            }
+                            await firebaseDb.ref().update(updates).catch(err => {
+                                if (isPermissionError(err)) {
+                                    console.warn(`[Firebase] Seed /${path}: permission denied (check Firebase rules). Skipping.`);
+                                } else {
+                                    console.warn(`[Firebase] seed failed for /${path}:`, err);
+                                }
+                            });
+                        }
+                    }
+                } catch (err) {
+                    if (isPermissionError(err)) {
+                        console.warn(`[Firebase] Cannot read /${path} for seeding: permission denied. Skipping.`);
+                    } else {
+                        console.warn(`[Firebase] seed check failed for /${path}:`, err);
                     }
                 }
             }
@@ -2995,17 +3020,12 @@
                 console.warn('[Firebase] startRoleBasedRealtimeSync: not ready');
                 return;
             }
-            const role = currentUserRole || currentUser?.role || 'guest';
-            console.log('[Firebase] Starting role-based sync for role:', role);
-
-            // FIX: only start admin-level listeners after role confirmed as admin
-            if (role === 'admin' || role === 'accountant') {
-                await startFirebaseRealtimeSync();
-            } else {
-                // For non-admin roles, start restricted sync
-                await startFirebaseRealtimeSync();
+            // FIX: prevent duplicate sync — if listeners are already active, skip
+            if (firebaseSyncStarted) {
+                console.log('[Firebase] Realtime sync already active, skipping duplicate start.');
+                return;
             }
-            console.log('[Firebase] Realtime listeners started for role:', role);
+            await startFirebaseRealtimeSync();
         }
         window.startRoleBasedRealtimeSync = startRoleBasedRealtimeSync;
         async function startFirebaseRealtimeSync() {
@@ -6378,7 +6398,8 @@
                     console.warn('[Firebase] No authenticated user on auth state change.');
                     return;
                 }
-                if (currentUser) return; // already restored this session
+                // FIX: prevent duplicate sync — if login is in progress or already completed, skip
+                if (currentUser || firebaseSyncStarted) return;
 
                 try {
                     console.log('[Firebase] Authenticated UID:', user.uid);
