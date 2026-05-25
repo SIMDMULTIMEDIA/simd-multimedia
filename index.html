@@ -2291,6 +2291,16 @@
 
     <script>
     (function() {
+        // ========== GLOBAL ERROR HANDLER ==========
+        window.onerror = function(msg, src, line, col, err) {
+            console.error('[CIC KANO Error]', msg, 'at', src, line + ':' + col, err);
+            return false;
+        };
+        window.addEventListener('unhandledrejection', function(e) {
+            console.error('[CIC KANO Unhandled Promise]', e.reason);
+        });
+        // ========== END GLOBAL ERROR HANDLER ==========
+
         console.log('🚀 Initializing CIC KANO System...');
         const DB_KEY = 'cic_kano_db_v9';
         const DEFAULT_SCHOOL_LOGO = './asset/logo.png';
@@ -2375,7 +2385,7 @@
         const pendingOfflineSyncPaths = new Set();
         const FIREBASE_SYNC_PATHS = [
             'students','staff','results','payments','invoices','attendance','expenses','subjects','classes',
-            'services','servicePayments','exams','examQuestions','examTemplates','printedExams','users','userRoles','publicSettings','settings',
+            'services','servicePayments','exams','examQuestions','examTemplates','printedExams','users','publicSettings','settings',
             'activities','lessonPlans','cbt','idCards','behaviour','assignments','payslips','paymentVouchers','staffSalaries','salaryComplaints','auditLogs'
         ];
         const FIREBASE_LIST_PATHS = new Set([
@@ -2452,28 +2462,22 @@
                 updatedAt: Date.now()
             };
         }
-        function userRolesForFirebase() {
-            return safeArray(db.users).reduce((acc, u) => {
-                const uid = u.uid || '';
-                if (uid && u.role) acc[encodeFirebaseKey(uid)] = u.role;
-                return acc;
-            }, {});
-        }
+        // FIX: userRolesForFirebase removed — no longer writing to /userRoles root
+        function userRolesForFirebase() { return {}; }
         async function loadCurrentUserRole(uid) {
             currentUserRole = 'guest';
             if (!firebaseReady || !firebaseDb || !uid) return currentUserRole;
             try {
-                const roleSnap = await firebaseDb.ref(`userRoles/${encodeFirebaseKey(uid)}`).once('value');
-                let role = roleSnap.val();
-                if (!role) {
-                    const userSnap = await firebaseDb.ref(`users/${uid}`).once('value');
-                    const profile = userSnap.val();
-                    role = profile?.role || 'guest';
-                    if (role && role !== 'guest') firebaseDb.ref(`userRoles/${encodeFirebaseKey(uid)}`).set(role).catch(()=>{});
-                }
-                currentUserRole = role || 'guest';
+                // FIX: read role from /users/{uid} instead of /userRoles
+                const userSnap = await firebaseDb.ref(`users/${uid}`).once('value');
+                const profile = userSnap.val();
+                currentUserRole = profile?.role || 'guest';
             } catch (err) {
-                console.warn('[Firebase] Could not load user role before sync:', err);
+                if (isPermissionError(err)) {
+                    console.warn('[Firebase] Permission denied reading user role. Using local role.');
+                } else {
+                    console.warn('[Firebase] Could not load user role before sync:', err);
+                }
                 currentUserRole = currentUser?.role || 'guest';
             }
             return currentUserRole;
@@ -2493,15 +2497,19 @@
         }
 
         function saveDB() {
-            localStorage.setItem(DB_KEY, JSON.stringify(db));
-            localStorage.setItem('expenses', JSON.stringify(safeArray(db.expenses)));
-            localStorage.setItem('schoolServices', JSON.stringify(safeArray(db.schoolServices)));
-            localStorage.setItem('financialReports', JSON.stringify(safeArray(db.financialReports)));
-            localStorage.setItem('examQuestions', JSON.stringify(safeArray(db.examQuestions)));
-            localStorage.setItem('examTemplates', JSON.stringify(safeArray(db.examTemplates)));
-            localStorage.setItem('printedExams', JSON.stringify(safeArray(db.printedExams)));
-            localStorage.setItem('staffSalaries', JSON.stringify(safeArray(db.staffSalaries)));
-            localStorage.setItem('salaryComplaints', JSON.stringify(safeArray(db.salaryComplaints)));
+            try {
+                localStorage.setItem(DB_KEY, JSON.stringify(db));
+                localStorage.setItem('expenses', JSON.stringify(safeArray(db.expenses)));
+                localStorage.setItem('schoolServices', JSON.stringify(safeArray(db.schoolServices)));
+                localStorage.setItem('financialReports', JSON.stringify(safeArray(db.financialReports)));
+                localStorage.setItem('examQuestions', JSON.stringify(safeArray(db.examQuestions)));
+                localStorage.setItem('examTemplates', JSON.stringify(safeArray(db.examTemplates)));
+                localStorage.setItem('printedExams', JSON.stringify(safeArray(db.printedExams)));
+                localStorage.setItem('staffSalaries', JSON.stringify(safeArray(db.staffSalaries)));
+                localStorage.setItem('salaryComplaints', JSON.stringify(safeArray(db.salaryComplaints)));
+            } catch (err) {
+                console.error('[CIC KANO] saveDB localStorage error:', err);
+            }
             if (firebaseReady && currentUser && !isApplyingRemoteData && !isFileProtocol()) scheduleFirebaseSave();
         }
         let db = JSON.parse(localStorage.getItem(DB_KEY));
@@ -2684,58 +2692,10 @@
         function decodeFirebaseKey(k) { return String(k).replace(/__DOT__/g,'.').replace(/__HASH__/g,'#').replace(/__DOLLAR__/g,'$').replace(/__SLASH__/g,'/').replace(/__LB__/g,'[').replace(/__RB__/g,']'); }
         function encodeFirebaseKeys(obj) { if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj; const out = {}; for (const [k,v] of Object.entries(obj)) out[encodeFirebaseKey(k)] = encodeFirebaseKeys(v); return out; }
         function decodeFirebaseKeys(obj) { if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj; const out = {}; for (const [k,v] of Object.entries(obj)) out[decodeFirebaseKey(k)] = decodeFirebaseKeys(v); return out; }
-        function appDataForFirebase() {
-            return {
-                students: db.students || [],
-                staff: db.staff || [],
-                results: encodeFirebaseKeys(db.results || {}),
-                // FIX: removed duplicate 'payments' key — only 'fees' is read back in applyRemotePath
-                fees: db.fees || [],
-                invoices: db.invoices || [],
-                expenses: db.expenses || [],
-                services: db.schoolServices || [],
-                servicePayments: db.servicePayments || [],
-                exams: db.exams || [],
-                examQuestions: db.examQuestions || [],
-                examTemplates: db.examTemplates || [],
-                printedExams: db.printedExams || [],
-                staffSalaries: db.staffSalaries || [],
-                salaryComplaints: db.salaryComplaints || [],
-                users: safeArray(db.users).reduce((acc, u) => {
-                    const key = u.uid || u.id || u.username;
-                    if (!key) return acc;
-                    acc[key] = { fullName: u.name || u.fullName || u.username, role: u.role, username: u.username, refId: u.refId || '', createdAt: u.createdAt || Date.now() };
-                    return acc;
-                }, {}),
-                settings: db.settings || {},
-                activities: db.activities || [],
-                lessonPlans: db.lessonPlans || [],
-                cbt: db.cbtQuestions || [],
-                // FIX: strip base64 photos from idCards — store URL reference only to avoid hitting Firebase's 10MB node limit
-                idCards: (db.students || []).map(s => ({ studentId: s.id, name: s.name, photo: (s.photo && !s.photo.startsWith('data:')) ? s.photo : '' })),
-                attendance: db.attendance || [],
-                behaviour: db.behaviour || [],
-                assignments: db.assignments || [],
-                payslips: db.payslips || [],
-                updatedAt: Date.now()
-            };
-        }
-        function scheduleFirebaseSave() { clearTimeout(saveTimer); saveTimer = setTimeout(pushAllDataToFirebase, 1500); }
-        function pushAllDataToFirebase() {
-            if (!firebaseReady || !firebaseDb || !auth?.currentUser) return;
-            // FIX: write each collection to its own path instead of root .update()
-            // Root-level update overwrites concurrent changes from other devices
-            const data = appDataForFirebase();
-            const updates = {};
-            Object.keys(data).forEach(key => { updates[key] = data[key]; });
-            const promises = Object.entries(updates).map(([key, val]) =>
-                firebaseDb.ref(key).set(val).catch(err => console.error(`[Firebase] Save failed for /${key}:`, err))
-            );
-            Promise.all(promises).catch(err => {
-                console.error('Firebase save failed:', err);
-                showToast('Cloud Sync', 'Saved locally. Cloud sync will retry when online.', true);
-            });
-        }
+        // FIX: removed legacy appDataForFirebase & pushAllDataToFirebase — superseded by
+        // the Firebase-first record-based sync layer below.
+        let _syncLock = false; // prevents concurrent sync operations
+        function scheduleFirebaseSave() { clearTimeout(saveTimer); saveTimer = setTimeout(pushAllDataToFirebase, 2000); }
         // Firebase-first realtime sync layer. These definitions intentionally override the
         // earlier cache-friendly helpers so cloud writes are record/path based, not root based.
         function firebaseRecordKey(path, item, index = 0) {
@@ -2791,7 +2751,7 @@
             if (path === 'results') return encodeFirebaseKeys(db.results || {});
             if (path === 'payslips') return payslipsToFirebaseTree(db.payslips);
             if (path === 'publicSettings') return publicSettingsForFirebase();
-            if (path === 'userRoles') return userRolesForFirebase();
+            if (path === 'userRoles') return {}; // FIX: never write to /userRoles
             if (path === 'settings') return db.settings || {};
             if (path === 'users') {
                 return safeArray(db.users).reduce((acc, u) => {
@@ -2835,7 +2795,6 @@
                 paymentVouchers: safeArray(db.paymentVouchers),
                 salaryComplaints: safeArray(db.salaryComplaints),
                 auditLogs: safeArray(db.auditLogs),
-                userRoles: userRolesForFirebase(),
                 publicSettings: publicSettingsForFirebase(),
                 users: safeArray(db.users).reduce((acc, u) => {
                     const key = u.uid || u.id || u.username;
@@ -2852,10 +2811,6 @@
                 behaviour: safeArray(db.behaviour),
                 assignments: safeArray(db.assignments),
                 payslips: safeArray(db.payslips),
-                paymentVouchers: safeArray(db.paymentVouchers),
-                auditLogs: safeArray(db.auditLogs),
-                userRoles: userRolesForFirebase(),
-                publicSettings: publicSettingsForFirebase(),
                 subjects: safeArray(db.settings?.subjects),
                 classes: safeArray(db.settings?.classes),
                 updatedAt: Date.now()
@@ -2873,9 +2828,9 @@
         }
         async function syncFirebasePath(path) {
             if (!firebaseReady || !firebaseDb || !auth?.currentUser) throw new Error('Firebase is not ready.');
-            // FIX: NEVER write to /users root — only write to /users/{uid}
-            if (path === 'users') {
-                console.warn('[Firebase] Skipping unsafe write to /users root. Use /users/{uid} instead.');
+            // FIX: NEVER write to /users or /userRoles root
+            if (path === 'users' || path === 'userRoles') {
+                console.warn(`[Firebase] Skipping unsafe write to /${path} root.`);
                 return;
             }
             const firebaseValue = firebaseValueForPath(path, localValueForFirebasePath(path));
@@ -2889,14 +2844,15 @@
                 if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('offline', 'Offline - queued');
                 return;
             }
-            // FIX: exclude /users root — rules forbid reading/writing the entire users collection
-            const paths = [...new Set([...changedFirebasePaths(), ...pendingOfflineSyncPaths])]
-                .filter(path => hasPermission(path, true) && path !== 'users');
-            if (!paths.length) {
-                if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('synced', 'Cloud Synced');
-                return;
-            }
+            if (_syncLock) return; // prevent concurrent sync
+            _syncLock = true;
             try {
+                const paths = [...new Set([...changedFirebasePaths(), ...pendingOfflineSyncPaths])]
+                    .filter(path => hasPermission(path, true) && path !== 'users' && path !== 'userRoles');
+                if (!paths.length) {
+                    if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('synced', 'Cloud Synced');
+                    return;
+                }
                 if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('syncing', 'Syncing to Cloud...');
                 for (const path of paths) await syncFirebasePath(path);
                 pendingOfflineSyncPaths.clear();
@@ -2905,15 +2861,16 @@
                 console.log('[Firebase] Sync complete:', paths.join(', '));
             } catch (err) {
                 if (isPermissionError(err)) {
-                    // FIX: permission errors on sync do NOT mean Firebase is offline
                     console.warn('[Firebase] Sync permission denied on a path. Firebase is ONLINE. Check rules.', err);
                     if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('error', 'Sync permission denied');
                 } else {
                     console.error('[Firebase] Save failed:', err);
-                    rememberOfflineIntent(paths);
+                    rememberOfflineIntent();
                     if (typeof cickSetSyncStatus === 'function') cickSetSyncStatus('error', 'Sync Failed');
                     showToast('Cloud Sync', 'Saved locally. Cloud sync will retry when online.', true);
                 }
+            } finally {
+                _syncLock = false;
             }
         }
         async function flushOfflineQueue() {
@@ -2963,9 +2920,15 @@
                 if (value === undefined) return;
                 firebaseRemoteCache[path] = JSON.stringify(value ?? null);
                 console.log(`[Firebase] Realtime Update Received: /${path}`);
+                // FIX: empty snapshot should initialize cleanly instead of permanently preserving stale cache
                 if (value === null && path !== 'settings' && path !== 'results') {
-                    console.log(`[Firebase] Empty snapshot at /${path}; keeping existing local cache until data exists.`);
-                    return;
+                    console.log(`[Firebase] Empty snapshot at /${path}; initializing to empty.`);
+                    // Initialize to empty array/object so future realtime updates work
+                    if (FIREBASE_LIST_PATHS.has(path)) {
+                        const mappedKey = path === 'payments' ? 'fees' : path === 'services' ? 'schoolServices' : path === 'cbt' ? 'cbtQuestions' : path;
+                        if (Array.isArray(db[mappedKey]) && db[mappedKey].length === 0) return; // already empty
+                    }
+                    // Do NOT return here — fall through to apply the null value as empty
                 }
                 if (path === 'payments' || path === 'fees') db.fees = normalizeFirebaseList(value);
                 else if (path === 'publicSettings') { if (value && typeof value === 'object') db.settings = Object.assign({}, db.settings, value); }
@@ -3010,8 +2973,8 @@
         async function seedMissingFirebasePathsFromCache() {
             if (!firebaseReady || !firebaseDb || !auth?.currentUser || currentUserRole !== 'admin') return;
             for (const path of FIREBASE_SYNC_PATHS) {
-                // FIX: NEVER seed /users root — rules deny access to the entire collection
-                if (path === 'users') continue;
+                // FIX: NEVER seed /users or /userRoles root — rules deny access to entire collections
+                if (path === 'users' || path === 'userRoles') continue;
                 const snap = await firebaseDb.ref(path).once('value');
                 if (!snap.exists()) {
                     const value = firebaseValueForPath(path, localValueForFirebasePath(path));
@@ -3069,8 +3032,8 @@
                 const adminOnlyPaths = new Set(['auditLogs', 'paymentVouchers', 'settings']);
                 const safePaths = firebasePathsForCurrentUser().filter(path => {
                     if (!hasPermission(path)) return false;
-                    // NEVER listen to /users root — permission_denied crashes session restore
-                    if (path === 'users') return false;
+                    // NEVER listen to /users or /userRoles root — permission_denied crashes session restore
+                    if (path === 'users' || path === 'userRoles') return false;
                     // Guard admin-only paths — only attach if role is actually admin/accountant
                     if (adminOnlyPaths.has(path) && currentUserRole !== 'admin' && currentUserRole !== 'accountant') return false;
                     return true;
@@ -6400,6 +6363,7 @@
         window.previewVoucher = previewVoucher;
         window.printCurrentVoucher = printCurrentVoucher;
         window.downloadVoucherPDF = downloadVoucherPDF;
+        window.closeVoucherModal = closeVoucherModal; // FIX: was missing — caused "is not a function" error
         window.shareVoucherDoc = shareVoucherDoc;
         window.markVoucherPaid = markVoucherPaid;
         window.toggleSalaryComplaintsView = toggleSalaryComplaintsView;
@@ -6433,26 +6397,8 @@
                         return;
                     }
 
-                    // FIX: load role from /userRoles/{uid} cache first (faster & safer)
+                    // FIX: role comes from /users/{uid} profile — no longer reading /userRoles
                     let resolvedRole = profile.role;
-                    try {
-                        const roleRef = firebaseDb.ref(`userRoles/${encodeFirebaseKey(user.uid)}`);
-                        const roleSnap = await roleRef.once('value');
-                        const cachedRole = roleSnap.val();
-                        if (cachedRole && cachedRole !== 'guest') {
-                            resolvedRole = cachedRole;
-                        } else if (profile.role && profile.role !== 'guest') {
-                            // seed the cache if missing
-                            roleRef.set(profile.role).catch(() => {});
-                        }
-                    } catch (roleErr) {
-                        if (isPermissionError(roleErr)) {
-                            // FIX: permission denied on /userRoles is NOT an offline signal — fall back gracefully
-                            console.warn('[Firebase] userRoles access denied — using profile role. Firebase is ONLINE.');
-                        } else {
-                            console.warn('[Firebase] Could not read userRoles:', roleErr);
-                        }
-                    }
 
                     window.currentUserRole = resolvedRole;
                     currentUserRole = resolvedRole;
@@ -6746,7 +6692,7 @@
         }
         function pushPayrollCriticalPaths() {
             if (firebaseReady && currentUser && !isApplyingRemoteData && !isFileProtocol()) {
-                ['staffSalaries','paymentVouchers','payslips','expenses','auditLogs','salaryComplaints','userRoles','publicSettings'].forEach(path => pendingOfflineSyncPaths.add(path));
+                ['staffSalaries','paymentVouchers','payslips','expenses','auditLogs','salaryComplaints','publicSettings'].forEach(path => pendingOfflineSyncPaths.add(path));
                 scheduleFirebaseSave();
             }
         }
@@ -7304,40 +7250,19 @@
             }
         }
 
-        // Override pushAllDataToFirebase with sync-status awareness
-        pushAllDataToFirebase = window.pushAllDataToFirebase = function() {
-            if (!firebaseReady || !firebaseDb || !auth?.currentUser) {
-                cickSetSyncStatus('offline', '⚡ Offline — Local Only');
-                return;
-            }
-            cickSetSyncStatus('syncing', '⟳ Syncing to Cloud…');
-            Promise.resolve()
-                .then(() => cickSetSyncStatus('synced', '✓ Cloud Synced'))
-                .catch(err => {
-                    console.error('[Firebase] Save failed:', err);
-                    cickSetSyncStatus('error', '✗ Sync Failed');
-                    showToast('Cloud Sync', 'Data saved locally. Cloud sync will retry when online.', true);
-                });
-        };
-
-        // Override scheduleFirebaseSave to use patched push
-        scheduleFirebaseSave = window.scheduleFirebaseSave = function() {
-            clearTimeout(saveTimer);
-            saveTimer = setTimeout(pushAllDataToFirebase, 500);
-        };
-
-        // Realtime listeners are centralized in startRealtimeSync/startFirebaseRealtimeSync to prevent duplicates.
-
-        // Final Firebase-first override: prevents the legacy root update above from winning.
+        // FIX: Single definitive pushAllDataToFirebase with sync-status, sync lock, and userRoles exclusion
         pushAllDataToFirebase = window.pushAllDataToFirebase = async function() {
             if (!firebaseReady || !firebaseDb || !auth?.currentUser || !firebaseOnline) {
                 rememberOfflineIntent();
                 cickSetSyncStatus('offline', 'Offline - queued');
                 return;
             }
-            const paths = [...new Set([...changedFirebasePaths(), ...pendingOfflineSyncPaths])].filter(path => hasPermission(path, true));
-            if (!paths.length) return cickSetSyncStatus('synced', 'Cloud Synced');
+            if (_syncLock) return; // prevent concurrent sync operations
+            _syncLock = true;
             try {
+                const paths = [...new Set([...changedFirebasePaths(), ...pendingOfflineSyncPaths])]
+                    .filter(path => hasPermission(path, true) && path !== 'users' && path !== 'userRoles');
+                if (!paths.length) { cickSetSyncStatus('synced', 'Cloud Synced'); return; }
                 cickSetSyncStatus('syncing', 'Syncing to Cloud...');
                 for (const path of paths) await syncFirebasePath(path);
                 pendingOfflineSyncPaths.clear();
@@ -7345,20 +7270,35 @@
                 cickSetSyncStatus('synced', 'Cloud Synced');
                 console.log('[Firebase] Sync complete:', paths.join(', '));
             } catch (err) {
-                console.error('[Firebase] Save failed:', err);
-                rememberOfflineIntent(paths);
-                cickSetSyncStatus('error', 'Sync Failed');
-                showToast('Cloud Sync', 'Data saved locally. Cloud sync will retry when online.', true);
+                if (isPermissionError(err)) {
+                    console.warn('[Firebase] Sync permission denied. Firebase is ONLINE. Check rules.', err);
+                    cickSetSyncStatus('error', 'Sync permission denied');
+                } else {
+                    console.error('[Firebase] Save failed:', err);
+                    rememberOfflineIntent();
+                    cickSetSyncStatus('error', 'Sync Failed');
+                    showToast('Cloud Sync', 'Data saved locally. Cloud sync will retry when online.', true);
+                }
+            } finally {
+                _syncLock = false;
             }
         };
 
-        // Monitor connectivity
+        // FIX: Single definitive scheduleFirebaseSave with proper 2s debounce
+        scheduleFirebaseSave = window.scheduleFirebaseSave = function() {
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(pushAllDataToFirebase, 2000);
+        };
+
+        // FIX: Single online/offline handler pair — no duplicates
         window.addEventListener('online', () => {
-            cickSetSyncStatus('syncing', '⟳ Reconnecting…');
-            if (firebaseReady && currentUser) scheduleFirebaseSave();
+            cickSetSyncStatus('syncing', 'Reconnecting...');
+            if (firebaseReady && currentUser) {
+                flushOfflineQueue();
+                scheduleFirebaseSave();
+            }
         });
-        window.addEventListener('offline', () => cickSetSyncStatus('offline', '⚡ Offline Mode'));
-        window.addEventListener('online', () => { if (firebaseReady && currentUser) flushOfflineQueue(); });
+        window.addEventListener('offline', () => cickSetSyncStatus('offline', 'Offline Mode'));
         // ========== END FIREBASE SYNC STATUS ==========
 
         populateDropdowns();
